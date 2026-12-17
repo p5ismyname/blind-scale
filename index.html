@@ -14,7 +14,7 @@
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    margin: 0; min-height: 100vh; min-height: 100svh; display: flex; align-items: center; justify-content: center;
     background: var(--bg); color: var(--fg);
     font: 17px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom);
@@ -30,48 +30,248 @@
     background: var(--accent); color: var(--accent-fg);
   }
   button.secondary { background: var(--soft); color: var(--fg); font-size: 16px; padding: 13px; }
+  button.link { width: auto; background: none; color: var(--muted); font-size: 14px; font-weight: 500; padding: 8px 10px; margin: 2px 0; }
   button:disabled { opacity: .45; }
   #count { color: var(--muted); font-size: 14px; margin: 14px 0 0; }
   textarea { width: 100%; height: 7em; margin-top: 12px; border-radius: 10px; border: 1px solid var(--soft); background: var(--bg); color: var(--fg); font: 12px ui-monospace, monospace; }
   .pulse { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); margin-right: 8px; animation: pulse 1s infinite ease-in-out; }
   @keyframes pulse { 50% { opacity: .2; transform: scale(.7); } }
+  details { margin-top: 16px; text-align: left; }
+  summary { color: var(--muted); font-size: 14px; text-align: center; padding: 6px; }
+  .note { color: var(--muted); font-size: 13px; margin: 6px 0; text-align: center; }
+  #logView { max-height: 45vh; overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 8px 0; padding: 10px; border-radius: 10px; background: var(--bg); font: 11px/1.45 ui-monospace, Menlo, monospace; }
+  #ver { color: var(--muted); font-size: 11px; margin: 12px 0 0; }
 </style>
 </head>
 <body>
 <main>
   <h1>Blind weigh-in</h1>
   <p class="sub">Saves your weight without ever showing it.</p>
-  <div id="status">Tap Weigh, wake the scale with your foot, then pick Runstar in the list.</div>
+  <div id="status">Tap Weigh, tap the scale with your toe to wake it (don't stand on it yet), then pick Runstar in the list.</div>
   <button id="weigh">Weigh</button>
   <button id="copyWeek" class="secondary">Copy this week for coach</button>
   <button id="copyAll" class="secondary">Copy full backup</button>
   <p id="count"></p>
+  <button id="undo" class="link" hidden>Undo last weigh-in</button>
   <textarea id="out" readonly hidden></textarea>
+  <details id="debug">
+    <summary>Debug log</summary>
+    <p class="note">Everything the page and the scale did, never the weight. If something goes wrong, copy it for your coach.</p>
+    <pre id="logView"></pre>
+    <button id="copyLog" class="secondary">Copy debug log</button>
+  </details>
+  <p id="ver"></p>
 </main>
 <script>
 "use strict";
-// Runstar-R6 (ICOMON FG2019LB-F): service FFB0, live readings on FFB2, final reading on FFB3.
+// Runstar-R6 (ICOMON FG2019LB-F): service FFB0, live readings on FFB2 (notify), final reading on FFB3 (indicate).
 // Packets are 20 bytes and byte 3 is the type. The weight is in grams, big-endian:
 // bytes 6-8 of a live packet (0xA2), bytes 5-7 of the final packet (0xA3).
+const VERSION = "2026-12-17.3";
 const SERVICE = "0000ffb0-0000-1000-8000-00805f9b34fb";
 const LIVE = "0000ffb2-0000-1000-8000-00805f9b34fb";
 const FINAL = "0000ffb3-0000-1000-8000-00805f9b34fb";
 const KEY = "blindWeighins.v1";
-const MIN_GRAMS = 30000;    // ignore anything too light to be a person standing on it
-const TIMEOUT_MS = 120000;
+const LOG_KEY = "blindWeighins.log.v1";
+const REJECT_KEY = "blindWeighins.rejected.v1";
+const MIN_GRAMS = 30000;        // anything lighter isn't a person standing on it
+const MAX_GRAMS = 250000;
+const MATCH_GRAMS = 200;        // the final must agree with the last live reading this closely
+const HISTORY_BAND = 0.07;      // and, once there are 3 recent readings, be within 7% of their median
+const STEP_TIMEOUT_MS = 20000;  // connecting, finding the scale's channels, starting to listen
+const CONNECT_HINT_MS = 5000;   // "still connecting" hint
+const WAIT_MS = 60000;          // longest wait for a reading once listening
+const QUIET_MS = 6000;          // nothing at all from the scale this long: hint that they may already be on it
+const SILENCE_MS = 1500;        // live readings stopped this long while measuring, with no final: decide
+const STABLE_MS = 3000;         // a live reading steady this long counts if the final never arrives (the scale locks after ~3.4 s)
+const LONG_STABLE_MS = 8000;    // ...or steady this long even while live readings keep coming
+const REARM_MS = 20000;         // after a too-light final, wait this long for a proper step-on
+const WATCH_MS = 250;
 
 const $ = (id) => document.getElementById(id);
+const describe = (e) => (e && e.name ? e.name + ": " : "") + ((e && e.message) || String(e));
+const toHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join(" ");
+const two = (n) => String(n).padStart(2, "0");
 
-function load() {
-  try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) { return []; }
+function localStamp(d) {
+  return d.getFullYear() + "-" + two(d.getMonth() + 1) + "-" + two(d.getDate()) + " " + two(d.getHours()) + ":" + two(d.getMinutes());
 }
-function save(list) { localStorage.setItem(KEY, JSON.stringify(list)); }
+
+function base64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => { const e = new Error(message); e.name = "TimeoutError"; reject(e); }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// ---------- Debug log ----------
+// Records everything, raw scale packets included, on this phone only. The on-screen view never
+// shows packet bytes or anything worked out from them; the full log leaves the phone only as
+// scrambled text, when "Copy debug log" is tapped.
+const dbg = (() => {
+  const MAX = 2500, EXPORT = 1200, SHOW = 150;
+  const boot = Math.random().toString(16).slice(2, 6);
+  let entries = [];
+  try { entries = JSON.parse(localStorage.getItem(LOG_KEY)) || []; } catch (e) { entries = []; }
+  if (!Array.isArray(entries)) entries = [];
+  let attempt = 0, run = null, saveTimer = null, viewTimer = null;
+
+  function persist() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    for (let keep = MAX; keep >= 50; keep = Math.floor(keep / 2)) {
+      try { entries = entries.slice(-keep); localStorage.setItem(LOG_KEY, JSON.stringify(entries)); return; }
+      catch (e) { /* storage full: keep fewer entries and try again */ }
+    }
+  }
+  function changed() {
+    if (!saveTimer) saveTimer = setTimeout(persist, 1500);
+    if (!viewTimer) viewTimer = setTimeout(render, 250);
+  }
+  function add(kind, text, data) {
+    try {
+      const e = { t: Date.now(), b: boot, a: attempt, k: kind, m: String(text) };
+      if (data !== undefined) e.d = data;
+      entries.push(e);
+      if (entries.length > MAX + 300) entries = entries.slice(-MAX);
+      run = null;
+      changed();
+      return e;
+    } catch (err) { return null; }
+  }
+  // Identical packets in a row (ignoring sequence number and checksum) become one entry with a count.
+  function packet(ch, bytes, cls) {
+    try {
+      const hex = toHex(bytes);
+      const same = ch + hex.slice(3, 56);
+      if (run && run.same === same && entries[entries.length - 1] === run.e) {
+        run.e.n = (run.e.n || 1) + 1;
+        run.e.tl = Date.now();
+        changed();
+        return;
+      }
+      const e = add("pkt", ch, { type: bytes.length > 3 ? bytes[3] : null, len: bytes.length, cls, hex });
+      run = e && { same, e };
+    } catch (err) {}
+  }
+  function screenLine(e) {
+    const time = new Date(e.t).toTimeString().slice(0, 8);
+    if (e.k !== "pkt") return time + "  " + e.m;
+    const d = e.d || {};
+    const name = d.type === 0xa1 ? "scale info" : d.type === 0xa2 ? "live reading" : d.type === 0xa3 ? "final reading"
+      : "other packet, type " + (d.type == null ? "?" : d.type.toString(16));
+    return time + "  " + name + (d.cls ? " (" + d.cls + ")" : "") + (e.n ? " ×" + e.n : "");
+  }
+  function render() {
+    clearTimeout(viewTimer);
+    viewTimer = null;
+    try {
+      const panel = $("debug"), view = $("logView");
+      if (!panel || !view || !panel.open) return;
+      view.textContent = entries.slice(-SHOW).map(screenLine).join("\n");
+      view.scrollTop = view.scrollHeight;
+    } catch (err) {}
+  }
+  function fullLine(e) {
+    const d = new Date(e.t);
+    let s = localStamp(d) + ":" + two(d.getSeconds()) + "." + String(d.getMilliseconds()).padStart(3, "0")
+      + " " + e.b + "#" + e.a + " " + e.k + " " + e.m;
+    if (e.n) s += " x" + e.n + " until " + new Date(e.tl).toTimeString().slice(0, 8);
+    if (e.d !== undefined) s += " " + JSON.stringify(e.d);
+    return s;
+  }
+  async function exportText() {
+    persist();
+    const recent = entries.slice(-EXPORT);
+    const header = "# blind-scale debug log | page " + VERSION + " | exported " + new Date().toISOString()
+      + " | " + recent.length + " of " + entries.length + " entries | " + navigator.userAgent;
+    const bytes = new TextEncoder().encode([header].concat(recent.map(fullLine)).join("\n"));
+    try {
+      if (typeof CompressionStream === "function") {
+        const zipped = await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+        return "BWLOG1Z:" + base64(new Uint8Array(zipped));
+      }
+    } catch (err) {}
+    return "BWLOG1:" + base64(bytes);
+  }
+  return {
+    add, packet, render, persist, exportText,
+    startAttempt() { attempt += 1; run = null; return attempt; },
+    trim(keep) { entries = entries.slice(-keep); persist(); },
+    get size() { return entries.length; },
+  };
+})();
+
+try {
+  window.addEventListener("error", (ev) => dbg.add("error", "page error: " + ev.message,
+    { at: (ev.filename || "") + ":" + ev.lineno + ":" + ev.colno, stack: ev.error && ev.error.stack }));
+  window.addEventListener("unhandledrejection", (ev) => dbg.add("error", "unhandled: " + describe(ev.reason),
+    { stack: ev.reason && ev.reason.stack }));
+  window.addEventListener("pagehide", () => { dbg.add("page", "page closing"); dbg.persist(); });
+  document.addEventListener("visibilitychange", () => {
+    dbg.add("page", "page " + document.visibilityState);
+    if (document.visibilityState === "hidden") dbg.persist();
+  });
+  if (navigator.bluetooth && navigator.bluetooth.addEventListener) {
+    navigator.bluetooth.addEventListener("availabilitychanged", (ev) => dbg.add("env", "bluetooth availability changed: " + ev.value));
+  }
+} catch (e) { dbg.add("error", "couldn't set up page watchers: " + describe(e)); }
+
+// ---------- Saved readings ----------
+function load() {
+  try { const list = JSON.parse(localStorage.getItem(KEY)); return Array.isArray(list) ? list : []; } catch (e) { return []; }
+}
+function save(list) {
+  const text = JSON.stringify(list);
+  try { localStorage.setItem(KEY, text); }
+  catch (e) {
+    dbg.add("fail", "saving the readings failed, making room: " + describe(e));
+    dbg.trim(100);
+    localStorage.setItem(KEY, text);  // if this fails too, the caller reports it
+  }
+}
+function median(xs) {
+  const s = xs.slice().sort((a, b) => a - b), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+const matchesLive = (g, seen) => seen.some((s) => Math.abs(g - s) <= MATCH_GRAMS);
+// Why a reading should not be saved, or "" if it looks right. Works on numbers, never shows them.
+// `seen` holds this attempt's person-size live readings: the final must agree with one of them.
+function vetReading(g, seen) {
+  if (g < MIN_GRAMS || g > MAX_GRAMS) return "out of range";
+  if (seen.length && !matchesLive(g, seen)) return "the final didn't match the live readings";
+  const monthAgo = Date.now() - 30 * 864e5;
+  const recent = load().filter((r) => Date.parse(r.t) >= monthAgo).slice(-7).map((r) => r.g);
+  if (recent.length >= 3) {
+    const m = median(recent);
+    if (Math.abs(g - m) / m > HISTORY_BAND) {
+      let prev = null;
+      try { prev = JSON.parse(localStorage.getItem(REJECT_KEY)); } catch (e) {}
+      if (prev && Date.now() - prev.t < 15 * 60000 && Math.abs(g - prev.g) / prev.g <= 0.015) {
+        dbg.add("info", "far from recent readings, but the same as the one turned away just before, so it counts");
+      } else {
+        try { localStorage.setItem(REJECT_KEY, JSON.stringify({ t: Date.now(), g })); } catch (e) {}
+        return "far from recent readings";
+      }
+    }
+  }
+  try { localStorage.removeItem(REJECT_KEY); } catch (e) {}
+  return "";
+}
 
 let shown = "";
 function setStatus(text, opts = {}) {
   const key = text + (opts.ok ? "|ok" : "") + (opts.busy ? "|busy" : "");
   if (key === shown) return;  // re-rendering would restart the pulse animation
   shown = key;
+  dbg.add("status", text);
   const el = $("status");
   el.className = opts.ok ? "ok" : "";
   el.innerHTML = "";
@@ -88,104 +288,335 @@ function refreshCount() {
   $("count").textContent = list.length
     ? plural(recent, "weigh-in") + " in the last 7 days, " + list.length + " saved in total"
     : "No weigh-ins saved yet";
+  $("undo").hidden = !list.length;
 }
 
-function localStamp(d) {
-  const p = (n) => String(n).padStart(2, "0");
-  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+// ---------- Weighing ----------
+function bytesOf(v) {
+  if (!v) return new Uint8Array(0);
+  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
+  if (v.byteLength !== undefined) return new Uint8Array(v.slice(0));  // a bare ArrayBuffer
+  if (Array.isArray(v)) return Uint8Array.from(v);
+  return new Uint8Array(0);
 }
-
-function bytesOf(dataView) { return new Uint8Array(dataView.buffer, dataView.byteOffset, dataView.byteLength); }
+const kindOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
 function liveGrams(b) { return (b[6] << 16) + (b[7] << 8) + b[8]; }
 function finalGrams(b) { return (b[5] << 16) + (b[6] << 8) + b[7]; }
+const classify = (g) => (g === 0 ? "empty" : g < MIN_GRAMS ? "light" : "person-size");
+const props = (c) => ["read", "write", "writeWithoutResponse", "notify", "indicate"].filter((p) => c && c.properties && c.properties[p]);
+
+async function step(name, fn) {
+  const t0 = Date.now();
+  try {
+    const result = await fn();
+    dbg.add("step", name + ": ok", { ms: Date.now() - t0 });
+    return result;
+  } catch (e) {
+    dbg.add("fail", name + ": " + describe(e), { ms: Date.now() - t0, stack: e && e.stack });
+    throw e;
+  }
+}
+
+// Bluefy's Bluetooth objects may have their own listener methods rather than the browser's usual
+// ones, so attach directly, fall back to the on... property, and always detach safely.
+function listen(target, type, fn) {
+  try { target.addEventListener(type, fn); return () => { try { target.removeEventListener(type, fn); } catch (e) {} }; }
+  catch (e) {
+    dbg.add("warn", "addEventListener failed for " + type + ", using on" + type + ": " + describe(e));
+    target["on" + type] = fn;
+    return () => { try { target["on" + type] = null; } catch (e2) {} };
+  }
+}
+
+function waitForReading(device, live, fin, t0, stats) {
+  return new Promise((resolve, reject) => {
+    let settled = false, measuring = false, quietHinted = false, candidate = null, best = null;
+    let subscribedAt = 0, lastPacketAt = 0, lastLiveAt = 0, lightFinalAt = 0, steadyValue = null, steadySince = 0;
+    const started = Date.now();
+    const seen = stats.seen;
+    const steadyRun = () => (steadyValue !== null && steadyValue >= MIN_GRAMS ? lastLiveAt - steadySince : 0);
+    const stops = [];
+    const watch = setInterval(check, WATCH_MS);
+
+    function settle(fn, arg) {
+      if (settled) return;
+      settled = true;
+      clearInterval(watch);
+      stops.forEach((stop) => stop());
+      fn(arg);
+    }
+    function onPacket(ch, ev, characteristic) {
+      try {
+        if (settled) return;
+        const v = (ev && ev.target && ev.target.value) || characteristic.value;
+        const b = bytesOf(v);
+        const now = Date.now();
+        lastPacketAt = now;
+        const type = b.length > 3 ? b[3] : -1;
+        if (stats.firstPacketMs === null) stats.firstPacketMs = now - t0;
+        const kind = type < 0 ? "short" : type.toString(16);
+        stats.types[kind] = (stats.types[kind] || 0) + 1;
+        if (!b.length && stats.types[kind] <= 3) dbg.add("warn", "a packet with no readable bytes", { value: kindOf(v), target: kindOf(ev && ev.target) });
+        let g = null;
+        if (b.length >= 9 && type === 0xa2) g = liveGrams(b);
+        if (b.length >= 9 && type === 0xa3) g = finalGrams(b);
+        dbg.packet(ch, b, g === null ? "" : classify(g));
+        if (g === null) return;
+        if (type === 0xa3) {
+          if (g >= MIN_GRAMS) {
+            stats.finalMs = now - t0;
+            settle(resolve, { g, src: "final" });
+          } else {
+            stats.lightFinals += 1;
+            lightFinalAt = now;
+            measuring = false;
+            candidate = null;
+            best = null;
+            setStatus("Take your foot off, then step on with both feet and stand still.", { busy: true });
+          }
+          return;
+        }
+        stats.lastLive = g;
+        lastLiveAt = now;
+        if (g !== steadyValue) { steadyValue = g; steadySince = now; }
+        if (g >= MIN_GRAMS) {
+          if (seen.length < 5000) seen.push(g);
+          candidate = null;
+          if (!measuring) {
+            measuring = true;
+            best = null;
+            lightFinalAt = 0;
+            if (stats.personMs === null) stats.personMs = now - t0;
+            setStatus("Measuring… stand still with both feet on.", { busy: true });
+          }
+          // The longest steady reading of this stand: stepping off passes through in-between readings.
+          const run = steadyRun();
+          if (!best || run >= best.run) best = { g, run };
+        } else if (measuring) {
+          measuring = false;
+          if (best && best.run >= STABLE_MS) {
+            // Stepped off after a steady reading: give the final a moment to arrive, else use the steady one.
+            candidate = { g: best.g, at: now };
+            dbg.add("info", "stepped off after a steady reading, waiting briefly for the final", { steadyMs: best.run });
+          } else {
+            setStatus("Step back on and stand still until this says Saved.", { busy: true });
+          }
+          best = null;
+        }
+      } catch (e) { dbg.add("error", "handling a packet: " + describe(e), { stack: e && e.stack }); }
+    }
+    function check() {
+      if (settled) return;
+      const now = Date.now();
+      const run = steadyRun();
+      if (candidate && now - candidate.at >= SILENCE_MS) {
+        dbg.add("warn", "no final came after stepping off; using the steady live reading");
+        return settle(resolve, { g: candidate.g, src: "live" });
+      }
+      if (measuring && now - lastPacketAt >= SILENCE_MS) {
+        if (best && best.run >= STABLE_MS) {
+          dbg.add("warn", "live readings stopped and no final came; using the steady live reading", { steadyMs: best.run });
+          return settle(resolve, { g: best.g, src: "live" });
+        }
+        dbg.add("fail", "live readings stopped before they settled, and no final came", { steadyMs: best ? best.run : 0 });
+        return settle(reject, new Error("the scale stopped before the reading settled"));
+      }
+      if (measuring && run >= LONG_STABLE_MS) {
+        dbg.add("warn", "steady for a long time but no final came; using the steady live reading", { steadyMs: run });
+        return settle(resolve, { g: steadyValue, src: "live" });
+      }
+      if (lightFinalAt && now - lightFinalAt >= REARM_MS) {
+        dbg.add("fail", "no proper step-on after a too-light reading");
+        return settle(reject, new Error("the scale didn't start a new reading"));
+      }
+      if (subscribedAt && !lastLiveAt && !quietHinted && now - subscribedAt >= QUIET_MS) {
+        quietHinted = true;
+        dbg.add("warn", "no live readings from the scale " + QUIET_MS / 1000 + " s after listening started", { anyPacket: !!lastPacketAt });
+        setStatus("Nothing from the scale yet. Step on now, or if you're already on it, step off and back on.", { busy: true });
+      }
+      if (now - started >= WAIT_MS) {
+        dbg.add("fail", "no reading within " + WAIT_MS / 1000 + " s");
+        return settle(reject, new Error("no reading within a minute"));
+      }
+    }
+
+    stops.push(listen(live, "characteristicvaluechanged", (ev) => onPacket("ffb2", ev, live)));
+    stops.push(listen(fin, "characteristicvaluechanged", (ev) => onPacket("ffb3", ev, fin)));
+    stops.push(listen(device, "gattserverdisconnected", () => {
+      dbg.add("fail", "the scale disconnected");
+      settle(reject, new Error("the scale went to sleep before it finished"));
+    }));
+    (async () => {
+      // The final channel first, so it is open before any live reading can arrive.
+      await step("listen to the final channel", () => withTimeout(fin.startNotifications(), STEP_TIMEOUT_MS, "starting to listen timed out"));
+      await step("listen to the live channel", () => withTimeout(live.startNotifications(), STEP_TIMEOUT_MS, "starting to listen timed out"));
+      subscribedAt = Date.now();
+      if (!settled && !measuring) setStatus("Connected. Step on now and stand still until this says Saved.", { busy: true });
+    })().catch((e) => settle(reject, new Error("couldn't listen to the scale: " + ((e && e.message) || e))));
+  });
+}
+
+// Keep the screen on while weighing, where the browser allows it: a locked phone stops the page.
+let wakeLock = null, wantAwake = false;
+function keepAwake(on) {
+  wantAwake = on;
+  try {
+    if (on) {
+      if (!navigator.wakeLock || typeof navigator.wakeLock.request !== "function") { dbg.add("env", "no screen wake lock in this browser"); return; }
+      navigator.wakeLock.request("screen").then((lock) => {
+        if (!wantAwake) { Promise.resolve(lock.release()).catch(() => {}); return; }
+        wakeLock = lock;
+        dbg.add("env", "screen kept awake while weighing");
+      }).catch((e) => dbg.add("env", "couldn't keep the screen awake: " + describe(e)));
+    } else if (wakeLock) {
+      const lock = wakeLock;
+      wakeLock = null;
+      Promise.resolve(lock.release()).catch(() => {});
+    }
+  } catch (e) { dbg.add("env", "screen wake lock: " + describe(e)); }
+}
 
 let busy = false;
 
 async function weigh() {
-  if (busy) return;
-  if (!navigator.bluetooth) { setStatus("Open this page in the Bluefy app: Safari can't use Bluetooth."); return; }
+  if (busy) { dbg.add("ui", "Weigh tapped again while busy, ignored"); return; }
+  const n = dbg.startAttempt();
+  dbg.add("weigh", "weigh-in " + n + " started");
+  if (!navigator.bluetooth) {
+    dbg.add("fail", "this browser has no Web Bluetooth");
+    setStatus("Open this page in the Bluefy app: Safari can't use Bluetooth.");
+    return;
+  }
   busy = true;
   $("weigh").disabled = true;
-  let device = null;
+  const t0 = Date.now();
+  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [] };
+  let device = null, outcome = "unknown", result = null;
   try {
-    setStatus("Wake the scale with your foot, then pick Runstar in the list.");
-    device = await navigator.bluetooth.requestDevice({
+    setStatus("Tap the scale with your toe to wake it (don't stand on it yet), then pick Runstar in the list.");
+    device = await step("pick scale", () => navigator.bluetooth.requestDevice({
       filters: [{ namePrefix: "Runstar" }, { services: [SERVICE] }],
       optionalServices: [SERVICE],
-    });
-    setStatus("Connecting…", { busy: true });
+    }));
+    dbg.add("info", "picked " + (device.name || "a device with no name"), { id: device.id });
+    keepAwake(true);
+    setStatus("Connecting… stay off the scale for now.", { busy: true });
+    const hint = setTimeout(() => setStatus("Still connecting… tap the scale with your toe to wake it.", { busy: true }), CONNECT_HINT_MS);
     let server;
-    try { server = await device.gatt.connect(); }
-    catch (e) { server = await device.gatt.connect(); }  // one retry
-    const service = await server.getPrimaryService(SERVICE);
-    const live = await service.getCharacteristic(LIVE);
-    const fin = await service.getCharacteristic(FINAL);
+    try {
+      const connect = (label) => step(label, () => withTimeout(device.gatt.connect(), STEP_TIMEOUT_MS, "couldn't connect to the scale"));
+      try { server = await connect("connect"); }
+      catch (e) { if (e && e.name === "TimeoutError") throw e; server = await connect("connect, second try"); }
+    } finally { clearTimeout(hint); }
+    stats.connectedMs = Date.now() - t0;
+    let service;
+    try {
+      service = await step("find the scale's service", () => withTimeout(server.getPrimaryService(SERVICE), STEP_TIMEOUT_MS, "finding the scale's service timed out"));
+    } catch (e) {
+      try { const all = await withTimeout(server.getPrimaryServices(), 5000, "listing services timed out"); dbg.add("info", "services the phone can see", { uuids: all.map((s) => s.uuid) }); }
+      catch (e2) { dbg.add("info", "couldn't list services: " + describe(e2)); }
+      throw e;
+    }
+    const live = await step("find the live channel", () => withTimeout(service.getCharacteristic(LIVE), STEP_TIMEOUT_MS, "finding the live channel timed out"));
+    const fin = await step("find the final channel", () => withTimeout(service.getCharacteristic(FINAL), STEP_TIMEOUT_MS, "finding the final channel timed out"));
+    dbg.add("info", "channel properties", { live: props(live), final: props(fin) });
 
-    const grams = await new Promise((resolve, reject) => {
-      let settled = false, measuring = false, timer = null;
-      const cleanup = () => {
-        clearTimeout(timer);
-        live.removeEventListener("characteristicvaluechanged", onPacket);
-        fin.removeEventListener("characteristicvaluechanged", onPacket);
-        device.removeEventListener("gattserverdisconnected", onGone);
-      };
-      const finish = (value) => { if (!settled) { settled = true; cleanup(); resolve(value); } };
-      const fail = (msg) => { if (!settled) { settled = true; cleanup(); reject(new Error(msg)); } };
-      function onPacket(ev) {
-        const b = bytesOf(ev.target.value);
-        if (b.length < 9) return;
-        if (b[3] === 0xa3) {
-          const g = finalGrams(b);
-          if (g >= MIN_GRAMS) finish(g);
-        } else if (b[3] === 0xa2 && !measuring && liveGrams(b) >= MIN_GRAMS) {
-          measuring = true;
-          setStatus("Measuring… stay still.", { busy: true });
-        }
-      }
-      function onGone() { fail("the scale went to sleep before it finished"); }
-      live.addEventListener("characteristicvaluechanged", onPacket);
-      fin.addEventListener("characteristicvaluechanged", onPacket);
-      device.addEventListener("gattserverdisconnected", onGone);
-      timer = setTimeout(() => fail("no reading within 2 minutes"), TIMEOUT_MS);
-      Promise.all([live.startNotifications(), fin.startNotifications()])
-        .then(() => { if (!settled && !measuring) setStatus("Connected. Step on and stand still until this says Saved.", { busy: true }); })
-        .catch((e) => fail("couldn't listen to the scale: " + e.message));
-    });
-
-    const now = new Date();
-    const list = load();
-    list.push({ t: now.toISOString(), local: localStamp(now), g: grams });
-    save(list);
-    setStatus("Saved ✓  You can step off.", { ok: true });
-    if (navigator.vibrate) navigator.vibrate(120);
+    result = await waitForReading(device, live, fin, t0, stats);
+    const why = vetReading(result.g, stats.seen);
+    if (why) {
+      outcome = "turned away: " + why;
+      dbg.add("fail", "reading not saved: " + why, { src: result.src });
+      setStatus(why === "far from recent readings"
+        ? "That didn't look like a full weigh-in, so it wasn't saved. Step off, tap Weigh and stand on the scale with both feet."
+        : "The scale's reading didn't add up, so nothing was saved. Step off, then tap Weigh to try again.");
+    } else {
+      const now = new Date();
+      const list = load();
+      list.push({ t: now.toISOString(), local: localStamp(now), g: result.g, src: result.src === "live" ? "l" : "f" });
+      save(list);
+      outcome = "saved (" + result.src + ")";
+      setStatus("Saved ✓  You can step off.", { ok: true });
+      if (navigator.vibrate) navigator.vibrate(120);
+    }
   } catch (e) {
-    if (e && e.name === "NotFoundError") setStatus("No scale picked. Wake it with your foot first, then tap Weigh again.");
-    else setStatus("That didn't work (" + ((e && e.message) || e) + "). Tap Weigh to try again.");
+    if (e && e.name === "NotFoundError" && !device) {
+      outcome = "no scale picked";
+      setStatus("No scale picked. Make sure the Starfit app is closed, tap the scale with your toe to wake it, then tap Weigh again.");
+    } else {
+      outcome = "failed: " + describe(e);
+      setStatus("That didn't work (" + ((e && e.message) || e) + "). Step off the scale, then tap Weigh to try again.");
+    }
   } finally {
-    try { if (device && device.gatt.connected) device.gatt.disconnect(); } catch (e) {}
+    // Disconnecting also cancels a connection attempt that is still waiting for the scale.
+    try { if (device) { device.gatt.disconnect(); dbg.add("step", "disconnected from the scale"); } }
+    catch (e) { dbg.add("fail", "disconnect: " + describe(e)); }
+    keepAwake(false);
+    dbg.add("summary", "weigh-in " + n + ": " + outcome, {
+      ms: Date.now() - t0, connectedMs: stats.connectedMs, packets: stats.types,
+      firstPacketMs: stats.firstPacketMs, personOnScaleMs: stats.personMs, finalMs: stats.finalMs,
+      lightFinalsIgnored: stats.lightFinals, src: result && result.src,
+      finalMatchesLive: !result || !stats.seen.length ? null : matchesLive(result.g, stats.seen),
+      finalEqualsLastLive: !result || stats.lastLive === null ? null : result.g === stats.lastLive,
+      finalPlausible: !result ? null : result.g >= MIN_GRAMS && result.g <= MAX_GRAMS,
+    });
+    dbg.persist();
     busy = false;
     $("weigh").disabled = false;
     refreshCount();
   }
 }
 
+// ---------- Undo ----------
+let undoArmedUntil = 0, undoTimer = null;
+function whenText(r) {
+  const today = localStamp(new Date()).slice(0, 10);
+  const yesterday = localStamp(new Date(Date.now() - 864e5)).slice(0, 10);
+  const day = r.local.slice(0, 10), time = r.local.slice(11, 16);
+  return day === today ? "today " + time : day === yesterday ? "yesterday " + time : day + " " + time;
+}
+function undoLast() {
+  const list = load();
+  if (!list.length) { refreshCount(); return; }
+  const when = whenText(list[list.length - 1]);
+  clearTimeout(undoTimer);
+  if (Date.now() > undoArmedUntil) {
+    undoArmedUntil = Date.now() + 6000;
+    $("undo").textContent = "Tap again to remove the weigh-in from " + when;
+    undoTimer = setTimeout(() => { undoArmedUntil = 0; $("undo").textContent = "Undo last weigh-in"; }, 6000);
+    return;
+  }
+  undoArmedUntil = 0;
+  list.pop();
+  save(list);
+  dbg.add("ui", "removed the weigh-in from " + when);
+  $("undo").textContent = "Undo last weigh-in";
+  setStatus("Removed the weigh-in from " + when + ".", { ok: true });
+  refreshCount();
+}
+
+// ---------- Copying ----------
 function encode(prefix, list) {
-  const text = list.map((r) => r.local + " " + r.g).join("\n");
+  const text = list.map((r) => r.local + " " + r.g + (r.src === "l" ? " l" : "")).join("\n");
   return prefix + btoa(text);
 }
 
-async function copyText(text, okMessage) {
+function showForManualCopy(text, message) {
   const out = $("out");
+  out.hidden = false;
+  out.value = text;
+  try { out.focus(); out.select(); out.setSelectionRange(0, text.length); } catch (e) {}
+  setStatus(message);
+}
+
+async function copyText(text, okMessage, what) {
   try {
     await navigator.clipboard.writeText(text);
-    out.hidden = true;
+    $("out").hidden = true;
+    dbg.add("ui", "copied " + what);
     setStatus(okMessage, { ok: true });
   } catch (e) {
-    out.hidden = false;
-    out.value = text;
-    out.focus();
-    out.select();
-    setStatus("Copy the scrambled text below and paste it in the coach chat.");
+    dbg.add("fail", "copying " + what + ": " + describe(e));
+    showForManualCopy(text, "Copy the scrambled text below and paste it in the coach chat.");
   }
 }
 
@@ -193,18 +624,68 @@ function copyWeek() {
   const since = Date.now() - 8 * 864e5;
   const list = load().filter((r) => Date.parse(r.t) >= since);
   if (!list.length) { setStatus("Nothing saved in the last 8 days yet."); return; }
-  copyText(encode("BW1:", list), plural(list.length, "weigh-in") + " copied. Paste it in the coach chat.");
+  copyText(encode("BW1:", list), plural(list.length, "weigh-in") + " from the last 8 days copied. Paste it in the coach chat.", "the week (" + list.length + ")");
 }
 
 function copyAll() {
   const list = load();
   if (!list.length) { setStatus("Nothing saved yet."); return; }
-  copyText(encode("BWALL:", list), "Backup of " + plural(list.length, "weigh-in") + " copied.");
+  copyText(encode("BWALL:", list), "Backup of " + plural(list.length, "weigh-in") + " copied.", "the backup (" + list.length + ")");
+}
+
+async function copyLog() {
+  dbg.add("ui", "copy debug log tapped");
+  const textPromise = dbg.exportText();
+  try {
+    if (typeof ClipboardItem === "function" && navigator.clipboard && navigator.clipboard.write) {
+      // Safari only allows the copy inside the tap itself, so hand it the text as a promise.
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": textPromise.then((t) => new Blob([t], { type: "text/plain" })) })]);
+    } else {
+      await navigator.clipboard.writeText(await textPromise);
+    }
+    $("out").hidden = true;
+    setStatus("Debug log copied. Paste it in the coach chat.", { ok: true });
+  } catch (e) {
+    dbg.add("fail", "copying the debug log: " + describe(e));
+    showForManualCopy(await textPromise, "Copy the debug text below and paste it in the coach chat.");
+  }
+}
+
+// ---------- Start ----------
+function logBoot() {
+  let storage = "ok";
+  try { localStorage.setItem("blindWeighins.test", "1"); localStorage.removeItem("blindWeighins.test"); }
+  catch (e) { storage = describe(e); }
+  let tz = "";
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) {}
+  const bt = navigator.bluetooth;
+  dbg.add("boot", "page loaded, version " + VERSION, {
+    url: location.origin + location.pathname, ua: navigator.userAgent, secure: window.isSecureContext,
+    bluetooth: !!bt, getDevices: !!(bt && bt.getDevices), screenDim: !!(bt && bt.setScreenDimEnabled), wakeLock: !!navigator.wakeLock,
+    clipboard: !!(navigator.clipboard && navigator.clipboard.writeText), clipboardItem: typeof ClipboardItem === "function",
+    gzip: typeof CompressionStream === "function", storage, saved: load().length, logEntries: dbg.size, tz,
+    screen: screen.width + "x" + screen.height, visible: document.visibilityState,
+  });
+  if (bt && bt.getAvailability) {
+    bt.getAvailability()
+      .then((ok) => dbg.add("env", "bluetooth available: " + ok))
+      .catch((e) => dbg.add("env", "couldn't check bluetooth: " + describe(e)));
+  }
+  if (navigator.storage && navigator.storage.persist) {
+    navigator.storage.persist()
+      .then((ok) => dbg.add("env", "storage protected from clean-ups: " + ok))
+      .catch((e) => dbg.add("env", "couldn't protect storage: " + describe(e)));
+  }
 }
 
 $("weigh").addEventListener("click", weigh);
 $("copyWeek").addEventListener("click", copyWeek);
 $("copyAll").addEventListener("click", copyAll);
+$("copyLog").addEventListener("click", copyLog);
+$("undo").addEventListener("click", undoLast);
+$("debug").addEventListener("toggle", () => dbg.render());
+$("ver").textContent = "Page version " + VERSION;
+try { logBoot(); } catch (e) { dbg.add("error", "start-up logging failed: " + describe(e)); }
 refreshCount();
 </script>
 </body>
