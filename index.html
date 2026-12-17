@@ -67,7 +67,7 @@
 // Runstar-R6 (ICOMON FG2019LB-F): service FFB0, live readings on FFB2 (notify), final reading on FFB3 (indicate).
 // Packets are 20 bytes and byte 3 is the type. The weight is in grams, big-endian:
 // bytes 6-8 of a live packet (0xA2), bytes 5-7 of the final packet (0xA3).
-const VERSION = "2026-12-17.3";
+const VERSION = "2026-12-17.4";
 const SERVICE = "0000ffb0-0000-1000-8000-00805f9b34fb";
 const LIVE = "0000ffb2-0000-1000-8000-00805f9b34fb";
 const FINAL = "0000ffb3-0000-1000-8000-00805f9b34fb";
@@ -218,6 +218,7 @@ try {
   document.addEventListener("visibilitychange", () => {
     dbg.add("page", "page " + document.visibilityState);
     if (document.visibilityState === "hidden") dbg.persist();
+    else if (wantAwake) keepAwake(true);  // the lock is dropped while hidden; WebKit lets this page take it again
   });
   if (navigator.bluetooth && navigator.bluetooth.addEventListener) {
     navigator.bluetooth.addEventListener("availabilitychanged", (ev) => dbg.add("env", "bluetooth availability changed: " + ev.value));
@@ -447,8 +448,15 @@ function waitForReading(device, live, fin, t0, stats) {
       settle(reject, new Error("the scale went to sleep before it finished"));
     }));
     (async () => {
-      // The final channel first, so it is open before any live reading can arrive.
-      await step("listen to the final channel", () => withTimeout(fin.startNotifications(), STEP_TIMEOUT_MS, "starting to listen timed out"));
+      // The final channel first, so it is open before any live reading can arrive. If it can't be opened
+      // (it is indicate-only), carry on: the steady live reading is used instead.
+      try {
+        await step("listen to the final channel", () => withTimeout(fin.startNotifications(), STEP_TIMEOUT_MS, "starting to listen timed out"));
+      } catch (e) {
+        stats.finalChannel = false;
+        dbg.add("warn", "carrying on without the final channel; a steady live reading will be used");
+      }
+      if (settled) return;
       await step("listen to the live channel", () => withTimeout(live.startNotifications(), STEP_TIMEOUT_MS, "starting to listen timed out"));
       subscribedAt = Date.now();
       if (!settled && !measuring) setStatus("Connected. Step on now and stand still until this says Saved.", { busy: true });
@@ -457,17 +465,22 @@ function waitForReading(device, live, fin, t0, stats) {
 }
 
 // Keep the screen on while weighing, where the browser allows it: a locked phone stops the page.
-let wakeLock = null, wantAwake = false;
+// WebKit (so Bluefy) grants a wake lock only within 5 s of a tap, or again later in a page that was
+// granted one before, so the first request is made inside the Weigh tap itself.
+let wakeLock = null, wantAwake = false, wakePending = false;
 function keepAwake(on) {
   wantAwake = on;
   try {
     if (on) {
+      if (wakePending || (wakeLock && !wakeLock.released)) return;
       if (!navigator.wakeLock || typeof navigator.wakeLock.request !== "function") { dbg.add("env", "no screen wake lock in this browser"); return; }
+      wakePending = true;
       navigator.wakeLock.request("screen").then((lock) => {
+        wakePending = false;
         if (!wantAwake) { Promise.resolve(lock.release()).catch(() => {}); return; }
         wakeLock = lock;
         dbg.add("env", "screen kept awake while weighing");
-      }).catch((e) => dbg.add("env", "couldn't keep the screen awake: " + describe(e)));
+      }).catch((e) => { wakePending = false; dbg.add("env", "couldn't keep the screen awake: " + describe(e)); });
     } else if (wakeLock) {
       const lock = wakeLock;
       wakeLock = null;
@@ -489,8 +502,9 @@ async function weigh() {
   }
   busy = true;
   $("weigh").disabled = true;
+  keepAwake(true);  // inside the tap: WebKit refuses a wake lock asked for after the chooser
   const t0 = Date.now();
-  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [] };
+  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [], finalChannel: true };
   let device = null, outcome = "unknown", result = null;
   try {
     setStatus("Tap the scale with your toe to wake it (don't stand on it yet), then pick Runstar in the list.");
@@ -554,7 +568,7 @@ async function weigh() {
     dbg.add("summary", "weigh-in " + n + ": " + outcome, {
       ms: Date.now() - t0, connectedMs: stats.connectedMs, packets: stats.types,
       firstPacketMs: stats.firstPacketMs, personOnScaleMs: stats.personMs, finalMs: stats.finalMs,
-      lightFinalsIgnored: stats.lightFinals, src: result && result.src,
+      lightFinalsIgnored: stats.lightFinals, src: result && result.src, finalChannel: stats.finalChannel,
       finalMatchesLive: !result || !stats.seen.length ? null : matchesLive(result.g, stats.seen),
       finalEqualsLastLive: !result || stats.lastLive === null ? null : result.g === stats.lastLive,
       finalPlausible: !result ? null : result.g >= MIN_GRAMS && result.g <= MAX_GRAMS,
