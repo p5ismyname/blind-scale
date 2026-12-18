@@ -67,19 +67,27 @@
 // Runstar-R6 (ICOMON FG2019LB-F): service FFB0, live readings on FFB2 (notify), final reading on FFB3 (indicate).
 // Packets are 20 bytes and byte 3 is the type. The weight is in grams, big-endian:
 // bytes 6-8 of a live packet (0xA2), bytes 5-7 of the final packet (0xA3).
-const VERSION = "2026-12-18.6";
+const VERSION = "2026-12-18.7";
 const SERVICE = "0000ffb0-0000-1000-8000-00805f9b34fb";
 const LIVE = "0000ffb2-0000-1000-8000-00805f9b34fb";
 const FINAL = "0000ffb3-0000-1000-8000-00805f9b34fb";
 const KEY = "blindWeighins.v1";
 const LOG_KEY = "blindWeighins.log.v1";
 const REJECT_KEY = "blindWeighins.rejected.v1";
+const SCALE_KEY = "blindWeighins.scale.v1";  // the scale picked before, and how reconnecting to it by itself has gone
 const MIN_GRAMS = 30000;        // anything lighter isn't a person standing on it
 const MAX_GRAMS = 250000;
 const MATCH_GRAMS = 200;        // the final must agree with the last live reading this closely
 const HISTORY_BAND = 0.07;      // and, once there are 3 recent readings, be within 7% of their median
 const STEP_TIMEOUT_MS = 20000;  // connecting, finding the scale's channels, starting to listen
 const CONNECT_HINT_MS = 5000;   // "still connecting" hint
+const AUTO_CONNECT_MS = 15000;  // reconnecting by itself (no list): wait this long for the toe tap to wake the scale
+const AUTO_RETRY_MS = 1000;     // ...asking again this often while the phone says the scale isn't there
+const AUTO_MAX_FAILS = 2;       // reconnecting by itself failed this many weigh-ins in a row: use the list from then on
+const AUTO_EXTRA_WINDOWS = 2;   // ...a fresh wait after the page was away (hidden) during one, at most this often
+const AWAY_MS = 2000;           // ...counted as away if hidden (or frozen) longer than this
+const STALE_DISCONNECT_MS = 5000; // a disconnect signal this soon after the page's own disconnect, with the link up: a late one
+const HELD_CHECK_MS = 1500;     // after disconnecting, check this much later whether the phone kept the link up
 const WAIT_MS = 60000;          // longest wait for a reading once listening
 const QUIET_MS = 6000;          // nothing at all from the scale this long: hint that they may already be on it
 const SILENCE_MS = 1500;        // live readings stopped this long while measuring, with no final: decide
@@ -523,6 +531,7 @@ function waitForReading(device, live, fin, t0, stats) {
     stops.push(listen(live, "characteristicvaluechanged", (ev) => onPacket("ffb2", ev, live)));
     stops.push(listen(fin, "characteristicvaluechanged", (ev) => onPacket("ffb3", ev, fin)));
     stops.push(listen(device, "gattserverdisconnected", () => {
+      if (staleDisconnect(device)) { dbg.add("warn", "ignored a late disconnect signal from the previous connection"); return; }
       dbg.add("fail", "the scale disconnected");
       if (lonelyFinal) { stats.finalMs = lonelyFinal.ms; return settle(resolve, { g: lonelyFinal.g, src: "final" }); }
       const steadyG = candidate ? candidate.g : measuring && best && best.run >= STABLE_MS ? best.g : null;
@@ -582,6 +591,234 @@ function keepAwake(on) {
   } catch (e) { dbg.add("env", "screen wake lock: " + describe(e)); }
 }
 
+// ---------- Reconnecting without the list ----------
+// Bluefy can hand back a scale this page was allowed to use before (getDevices), so a Weigh tap can connect
+// to it straight away instead of showing the list. A reconnect only counts as working once a full reading
+// has come in through it. Every other outcome is a miss, and the miss is stored when the attempt starts,
+// so closing or reloading the page half-way counts too. After a miss the next Weigh shows the list (also
+// after a reload), and after AUTO_MAX_FAILS misses in a row the page always uses the list.
+let knownScale = null, useListOnce = false;
+// The device the weigh-in in progress is using (null while the list is open), and a connection that came in
+// after a reconnect gave up while another device was in use, to be closed when that weigh-in ends.
+let activeDevice = null, lateLink = null;
+// A device whose link stayed up after the page disconnected it (the scale can't show up in the list while
+// it is linked), and the page's last own disconnect, to recognise a disconnect signal that arrives late.
+let heldScale = null, ownDisconnect = null;
+// Set when a weigh-in on a kept connection got no reading: kept connections aren't used again on this visit (on some
+// phones the scale's messages go to another copy of the device, so the same kept connection would fail every time).
+let heldOff = false;
+function scaleMemory() {
+  try {
+    const m = JSON.parse(localStorage.getItem(SCALE_KEY) || "null");
+    return m && typeof m === "object" && !Array.isArray(m) ? m : {};
+  } catch (e) { return {}; }
+}
+// Returns whether the change was stored. Makes room the way saving a reading does if storage is full.
+function rememberScale(change) {
+  const text = JSON.stringify(Object.assign(scaleMemory(), change));
+  try { localStorage.setItem(SCALE_KEY, text); return true; }
+  catch (e) {
+    dbg.add("warn", "couldn't remember the scale, making room: " + describe(e));
+    try { dbg.trim(100); localStorage.setItem(SCALE_KEY, text); return true; }
+    catch (e2) { dbg.add("warn", "couldn't remember the scale: " + describe(e2)); return false; }
+  }
+}
+const autoFails = () => Number(scaleMemory().fails) || 0;
+function connectedNow(d) {
+  try { return !!(d && d.gatt && d.gatt.connected === true); } catch (e) { return false; }
+}
+// The server of a device the phone already has connected (another attempt may have made the link). Per the standard,
+// connect() on a connected device answers at once with its server; device.gatt is that server too.
+async function serverIfConnected(device) {
+  if (!connectedNow(device)) return null;
+  const again = await withTimeout(Promise.resolve().then(() => device.gatt.connect()), 1000, "no answer").catch(() => null);
+  if (again) return again;
+  return connectedNow(device) && typeof device.gatt.getPrimaryService === "function" ? device.gatt : null;
+}
+function findKnownScale() {
+  const bt = navigator.bluetooth;
+  if (!bt || typeof bt.getDevices !== "function") return;
+  if (autoFails() >= AUTO_MAX_FAILS) { dbg.add("env", "reconnecting by itself is off (it didn't work " + AUTO_MAX_FAILS + " weigh-ins in a row); the list is used"); return; }
+  // A miss on an earlier page load (or a page closed half-way through reconnecting): this visit uses the list, and
+  // doesn't ask for known devices at all (as .6), because on some phones the list's copy of the scale only gets the
+  // scale's messages if the page made no earlier copy.
+  if (scaleMemory().listNext) {
+    useListOnce = true;
+    dbg.add("env", "the last reconnect by itself didn't get a reading; this visit uses the list");
+    return;
+  }
+  const t = Date.now(), id = scaleMemory().id;
+  let asked;
+  try { asked = Promise.resolve(bt.getDevices()); }
+  catch (e) { dbg.add("env", "couldn't ask for known devices: " + describe(e)); return; }
+  withTimeout(asked, 5000, "no answer within 5 s").then((devices) => {
+    const all = Array.from(devices || []);
+    const usable = (d) => !!(d && d.gatt && typeof d.gatt.connect === "function");
+    const sameId = all.find((d) => usable(d) && id && d.id === id);
+    const byName = all.find((d) => usable(d) && /^Runstar/i.test(d.name || ""));
+    const d = sameId || byName || null;
+    dbg.add("env", "known devices: " + all.length, { ms: Date.now() - t, scale: d ? (sameId ? "same id as before" : "matched by name") : "none" });
+    if (!d || autoFails() >= AUTO_MAX_FAILS) return;
+    knownScale = d;
+    if (!busy && shown === "" && !useListOnce) setStatus("Tap Weigh, then tap the scale with your toe to wake it (don't stand on it yet).");
+  }).catch((e) => dbg.add("env", "couldn't get known devices: " + describe(e)));
+}
+// Called when a weigh-in starts reconnecting by itself: counts it as a miss until a reading comes in.
+function countAutoTry(stats) {
+  stats.autoCount = autoFails() + 1;
+  stats.autoStored = rememberScale({ fails: stats.autoCount, listNext: true });
+}
+// Connects to the known scale. The phone may say the scale isn't there until the toe tap wakes it, so ask again
+// every AUTO_RETRY_MS until AUTO_CONNECT_MS; a browser that has to see the scale's signal first is asked to watch for it.
+// A connect the phone is still working on is waited for again rather than asked twice. If the page was hidden
+// (or frozen) during the wait, the person gets a fresh wait once they're back, up to AUTO_EXTRA_WINDOWS times.
+async function reconnect(device, stats) {
+  const start = Date.now(), GAVE_UP = "couldn't find the scale by itself";
+  let unwatch = null, logged = false, last = null, pending = false, windowStart = start, extra = 0;
+  // Time the page spent hidden during the current wait.
+  let hiddenAt = document.visibilityState === "hidden" ? start : null, awayMs = 0, frozenMs = 0;
+  const stopVis = listen(document, "visibilitychange", () => {
+    if (document.visibilityState === "hidden") { if (hiddenAt === null) hiddenAt = Date.now(); }
+    else if (hiddenAt !== null) { awayMs += Date.now() - hiddenAt; hiddenAt = null; }
+  });
+  const hint = setTimeout(() => setStatus("Still looking for the scale… tap it with your toe (don't stand on it yet).", { busy: true }), CONNECT_HINT_MS);
+  try {
+    for (;;) {
+      if (!pending) {
+        stats.autoTries += 1;
+        pending = true;
+        last = Promise.resolve().then(() => device.gatt.connect());
+        last.then(() => { pending = false; }, () => { pending = false; });
+      }
+      const wait = Math.max(0, AUTO_CONNECT_MS - (Date.now() - windowStart)), setAt = Date.now();
+      try {
+        const server = await withTimeout(last, wait, GAVE_UP);
+        dbg.add("step", "reconnect: ok", { ms: Date.now() - start, tries: stats.autoTries });
+        return server;
+      } catch (e) {
+        if (!logged) { logged = true; dbg.add("info", "reconnect: " + describe(e), { ms: Date.now() - start }); }
+        // Only the page's own deadline ends the wait; a browser's TimeoutError is asked again like any other failure.
+        const ownTimeout = !!e && e.name === "TimeoutError" && e.message === GAVE_UP;
+        if (ownTimeout) {
+          const lateBy = Date.now() - setAt - wait;
+          if (lateBy > AWAY_MS) frozenMs += lateBy;  // the timer fired late: the page was frozen
+          // Another attempt (an earlier weigh-in's) may have connected this device meanwhile: use it.
+          { const via = await serverIfConnected(device); if (via) { dbg.add("step", "reconnect: the scale is connected after all", { ms: Date.now() - start }); return via; } }
+          // The phone may have connected just as the wait ended: give it a moment.
+          const late = await withTimeout(last, 1000, "still nothing").catch(() => null);
+          if (late) { dbg.add("step", "reconnect: ok, just after the wait", { ms: Date.now() - start }); return late; }
+        }
+        const hopeless = !!e && ["SecurityError", "NotAllowedError", "TypeError"].includes(e.name);
+        if (hopeless || ownTimeout || Date.now() - windowStart + AUTO_RETRY_MS >= AUTO_CONNECT_MS) {
+          // Another attempt (an earlier weigh-in's) may have connected this device meanwhile: use it.
+          { const via = await serverIfConnected(device); if (via) { dbg.add("step", "reconnect: the scale is connected after all", { ms: Date.now() - start }); return via; } }
+          // Away time: hidden time, or time the page was frozen (the same gap can show up in both: take the larger).
+          const away = Math.max(awayMs + (hiddenAt !== null ? Date.now() - hiddenAt : 0), frozenMs);
+          if (!hopeless && extra < AUTO_EXTRA_WINDOWS && (away > AWAY_MS || document.visibilityState === "hidden")) {
+            extra += 1;
+            awayMs = 0;
+            frozenMs = 0;
+            hiddenAt = document.visibilityState === "hidden" ? Date.now() : null;
+            windowStart = Date.now();
+            dbg.add("info", "reconnect: the page was away during the wait, so it keeps looking", { ms: Date.now() - start, awayMs: away, wait: extra + 1 });
+            setStatus("Still looking for the scale… tap it with your toe (don't stand on it yet).", { busy: true });
+            continue;
+          }
+          dbg.add("fail", "reconnect: gave up after " + stats.autoTries + (stats.autoTries === 1 ? " try" : " tries"), { ms: Date.now() - start, last: describe(e) });
+          closeIfLate(device, last);
+          const err = new Error(GAVE_UP);
+          err.name = "AutoConnectError";
+          throw err;
+        }
+        if (!unwatch && typeof device.watchAdvertisements === "function") unwatch = watchFor(device, start);
+        const sleptFrom = Date.now();
+        await new Promise((r) => setTimeout(r, AUTO_RETRY_MS));
+        const lateBy = Date.now() - sleptFrom - AUTO_RETRY_MS;
+        if (lateBy > AWAY_MS) frozenMs += lateBy;  // the page was frozen while waiting to ask again
+      }
+    }
+  } finally {
+    clearTimeout(hint);
+    stopVis();
+    if (unwatch) unwatch();
+  }
+}
+// Closes the page's link to a device (this also cancels a connect still waiting for the scale). If the phone
+// keeps the link up anyway, the scale can't show up in the list, so the next Weigh uses that link instead.
+function closeLink(device, what) {
+  ownDisconnect = { device, t: Date.now() };
+  try { device.gatt.disconnect(); dbg.add("step", what); }
+  catch (e) { dbg.add("fail", "disconnect: " + describe(e)); }
+  setTimeout(() => {
+    if (connectedNow(device) && !(busy && activeDevice === device)) {
+      heldScale = heldOff ? null : device;
+      dbg.add("warn", "the phone kept the scale connected after the page disconnected it; " + (heldOff ? "not used again on this visit" : "the next Weigh uses that connection"));
+    }
+  }, HELD_CHECK_MS);
+}
+// A disconnect signal for a link the page closed moments ago can arrive after a new link to the same device
+// is up. It isn't the new link dropping: the device still says it's connected.
+function staleDisconnect(device) {
+  return !!ownDisconnect && ownDisconnect.device === device && Date.now() - ownDisconnect.t < STALE_DISCONNECT_MS && connectedNow(device);
+}
+// If the phone keeps trying after the page gave up and the scale connects later anyway, the connected scale
+// stops showing up in the list. Close it at once, unless a weigh-in is using that device (then leave it) or
+// another device (then close it when that weigh-in ends).
+function closeIfLate(device, attempt) {
+  if (!attempt) return;
+  attempt.then(() => {
+    if (busy && activeDevice === device) return;
+    if (busy && activeDevice) { lateLink = device; dbg.add("warn", "the scale connected after giving up; closing it after this weigh-in"); return; }
+    dbg.add("warn", "the scale connected after giving up; disconnecting it");
+    closeLink(device, "disconnected the late connection");
+  }, () => {});
+}
+// Asks the browser to look out for the scale's signal; returns a function that stops it.
+function watchFor(device, start) {
+  let seen = false, stopped = false;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const stop = listen(device, "advertisementreceived", () => {
+    if (!seen && !stopped) { seen = true; dbg.add("info", "the scale's signal was seen", { ms: Date.now() - start }); }
+  });
+  const failed = (e) => { if (!stopped) dbg.add("info", "couldn't watch for the scale's signal: " + describe(e)); };
+  try {
+    Promise.resolve(device.watchAdvertisements(ctrl ? { signal: ctrl.signal } : undefined))
+      .then(() => { if (!stopped) dbg.add("info", "watching for the scale's signal"); }, failed);
+  } catch (e) { failed(e); }
+  return () => {
+    stopped = true;
+    stop();
+    try { if (ctrl) ctrl.abort(); } catch (e) {}
+    // Browsers with the older API ignore the signal and stop with unwatchAdvertisements().
+    try { if (typeof device.unwatchAdvertisements === "function") device.unwatchAdvertisements(); } catch (e) {}
+  };
+}
+// After a weigh-in that reconnected by itself. It worked only if a full reading came in (saved or not);
+// otherwise the miss counted when it started stands.
+function noteAuto(gotReading, device, stats) {
+  if (gotReading) {
+    rememberScale(device && device.id ? { fails: 0, listNext: false, id: String(device.id) } : { fails: 0, listNext: false });
+    return;
+  }
+  useListOnce = true;
+  if (!stats.autoStored) {
+    knownScale = null;
+    dbg.add("warn", "couldn't store that reconnecting by itself didn't work; the list is used until the page is reloaded");
+  } else if (stats.autoCount >= AUTO_MAX_FAILS) {
+    knownScale = null;
+    dbg.add("warn", "reconnecting by itself didn't work " + stats.autoCount + " weigh-ins in a row; the list is used from now on");
+  } else dbg.add("info", "reconnecting by itself didn't get a reading this time; the next Weigh shows the list");
+}
+// The reason shown on screen after a failure: the error's own words, minus any word with a digit in it (in any
+// script: ids, codes) and minus brackets, so the screen never shows a number or a half-closed bracket.
+function plainReason(e) {
+  const words = String((e && e.message) || e || "").split(/\s+/)
+    .filter((w) => w && !/\p{N}/u.test(w))
+    .map((w) => w.replace(/[()[\]{}]/g, ""))
+    .filter((w) => w);
+  return words.join(" ") || "the phone's Bluetooth reported an error";
+}
+
 let busy = false;
 
 async function weigh() {
@@ -597,29 +834,53 @@ async function weigh() {
   $("weigh").disabled = true;
   keepAwake(true);  // inside the tap: WebKit refuses a wake lock asked for after the chooser
   const t0 = Date.now();
-  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [], finalChannel: true, flagBits: {}, scaleStates: {} };
+  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [], finalChannel: true, flagBits: {}, scaleStates: {}, path: null, autoTries: 0 };
   let device = null, outcome = "unknown", result = null;
+  // A link the phone kept up after the page closed it: the scale can't show up in the list while it lasts, so use it.
+  const held = !heldOff && heldScale && connectedNow(heldScale) ? heldScale : null;
+  heldScale = null;
+  // Otherwise the scale picked on an earlier day, if the phone remembers it: connect without the list.
+  const auto = held || (knownScale && !useListOnce ? knownScale : null);
+  useListOnce = false;
+  if (!auto && scaleMemory().listNext) rememberScale({ listNext: false });  // the list is being used now
+  stats.path = held ? "held" : auto ? "auto" : "list";
   try {
-    setStatus("Tap the scale with your toe to wake it (don't stand on it yet), then pick Runstar in the list.");
-    device = await step("pick scale", () => navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: "Runstar" }, { services: [SERVICE] }],
-      optionalServices: [SERVICE],
-    }));
-    dbg.add("info", "picked " + (device.name || "a device with no name"), { id: device.id });
-    keepAwake(true);
-    setStatus("Connecting… stay off the scale for now.", { busy: true });
-    const hint = setTimeout(() => setStatus("Still connecting… tap the scale with your toe to wake it.", { busy: true }), CONNECT_HINT_MS);
     let server;
-    try {
-      const connect = (label) => step(label, () => withTimeout(device.gatt.connect(), STEP_TIMEOUT_MS, "couldn't connect to the scale"));
-      try { server = await connect("connect"); }
-      catch (e) { if (e && e.name === "TimeoutError") throw e; server = await connect("connect, second try"); }
-    } finally { clearTimeout(hint); }
+    if (auto) {
+      device = activeDevice = auto;
+      if (!held) countAutoTry(stats);
+      dbg.add("info", (held ? "using the connection the phone kept to " : "reconnecting by itself to ") + (device.name || "a device with no name"), { id: device.id });
+      setStatus("Tap the scale with your toe to wake it (don't stand on it yet).", { busy: true });
+      server = await reconnect(device, stats);
+      setStatus("Connecting… stay off the scale for now.", { busy: true });
+    } else {
+      setStatus("Tap the scale with your toe to wake it (don't stand on it yet), then pick Runstar in the list.");
+      device = await step("pick scale", () => navigator.bluetooth.requestDevice({
+        filters: [{ namePrefix: "Runstar" }, { services: [SERVICE] }],
+        optionalServices: [SERVICE],
+      }));
+      activeDevice = device;
+      dbg.add("info", "picked " + (device.name || "a device with no name"), { id: device.id });
+      if (knownScale && device !== knownScale && device.id && device.id === knownScale.id) dbg.add("info", "the list gave a different object for the scale the phone already knew");
+      keepAwake(true);
+      setStatus("Connecting… stay off the scale for now.", { busy: true });
+      const hint = setTimeout(() => setStatus("Still connecting… tap the scale with your toe to wake it.", { busy: true }), CONNECT_HINT_MS);
+      try {
+        const connect = (label) => step(label, () => withTimeout(device.gatt.connect(), STEP_TIMEOUT_MS, "couldn't connect to the scale"));
+        try { server = await connect("connect"); }
+        catch (e) { if (e && e.name === "TimeoutError") throw e; server = await connect("connect, second try"); }
+      } finally { clearTimeout(hint); }
+      if (device.id) rememberScale({ id: String(device.id) });
+    }
     stats.connectedMs = Date.now() - t0;
     let linkLost;
     const lost = new Promise((_, rej) => { linkLost = () => rej(new Error("the scale went to sleep before it finished")); });
     lost.catch(() => {});
-    const stopLost = listen(device, "gattserverdisconnected", () => { dbg.add("fail", "the scale disconnected while setting up"); linkLost(); });
+    const stopLost = listen(device, "gattserverdisconnected", () => {
+      if (staleDisconnect(device)) { dbg.add("warn", "ignored a late disconnect signal from the previous connection"); return; }
+      dbg.add("fail", "the scale disconnected while setting up");
+      linkLost();
+    });
     const guard = (p) => Promise.race([p, lost]);
     let service, live, fin;
     try {
@@ -660,20 +921,32 @@ async function weigh() {
   } catch (e) {
     if (e && e.name === "NotFoundError" && !device) {
       outcome = "no scale picked";
-      setStatus("No scale picked. Make sure the Starfit app is closed, tap the scale with your toe to wake it, then tap Weigh again.");
+      setStatus("No scale picked. Make sure the Starfit app is closed, tap the scale with your toe to wake it, then tap Weigh again. If Runstar still isn't in the list, close Bluefy fully and reopen it.");
+    } else if (e && e.name === "AutoConnectError") {
+      outcome = "failed: " + describe(e);
+      setStatus("Couldn't find the scale by itself. Tap Weigh again, tap the scale with your toe, then pick Runstar in the list.");
     } else {
       outcome = "failed: " + describe(e);
-      setStatus("That didn't work (" + ((e && e.message) || e) + "). Step off the scale, then tap Weigh to try again.");
+      setStatus("That didn't work (" + plainReason(e) + "). Step off the scale, then tap Weigh to try again.");
     }
   } finally {
     // Disconnecting also cancels a connection attempt that is still waiting for the scale.
-    try { if (device) { device.gatt.disconnect(); dbg.add("step", "disconnected from the scale"); } }
-    catch (e) { dbg.add("fail", "disconnect: " + describe(e)); }
+    if (device) closeLink(device, "disconnected from the scale");
     keepAwake(false);
+    activeDevice = null;
+    if (lateLink && lateLink !== device) closeLink(lateLink, "closed the connection that came after giving up");
+    lateLink = null;
+    // A reconnect only counts as working if a full reading came in through it (saved or not).
+    if (stats.path === "auto") noteAuto(result !== null, device, stats);
+    else if (stats.path === "held" && result === null) {
+      useListOnce = true;
+      heldOff = true;
+      dbg.add("warn", "the connection the phone kept didn't get a reading; it isn't used again on this visit");
+    }
     dbg.add("summary", "weigh-in " + n + ": " + outcome, {
       ms: Date.now() - t0, connectedMs: stats.connectedMs, packets: stats.types,
       firstPacketMs: stats.firstPacketMs, personOnScaleMs: stats.personMs, finalMs: stats.finalMs,
-      lightFinalsIgnored: stats.lightFinals, src: result && result.src, finalChannel: stats.finalChannel, flagBits: stats.flagBits, scaleStates: stats.scaleStates,
+      lightFinalsIgnored: stats.lightFinals, src: result && result.src, finalChannel: stats.finalChannel, flagBits: stats.flagBits, scaleStates: stats.scaleStates, path: stats.path, autoTries: stats.autoTries,
       finalMatchesLive: !result || !stats.seen.length ? null : matchesLive(result.g, stats.seen),
       finalEqualsLastLive: !result || stats.lastLive === null ? null : result.g === stats.lastLive,
       finalPlausible: !result ? null : result.g >= MIN_GRAMS && result.g <= MAX_GRAMS,
@@ -814,6 +1087,7 @@ $("ver").textContent = "Page version " + VERSION;
 try {
   if (logBoot() !== "ok") setStatus("This phone isn't letting the page store weigh-ins, so none would be kept. Check Bluefy isn't in Private Browsing, then reload this page.");
 } catch (e) { dbg.add("error", "start-up logging failed: " + describe(e)); }
+findKnownScale();
 refreshCount();
 </script>
 </body>
