@@ -67,7 +67,7 @@
 // Runstar-R6 (ICOMON FG2019LB-F): service FFB0, live readings on FFB2 (notify), final reading on FFB3 (indicate).
 // Packets are 20 bytes and byte 3 is the type. The weight is in grams, big-endian:
 // bytes 6-8 of a live packet (0xA2), bytes 5-7 of the final packet (0xA3).
-const VERSION = "2026-12-17.4";
+const VERSION = "2026-12-18.5";
 const SERVICE = "0000ffb0-0000-1000-8000-00805f9b34fb";
 const LIVE = "0000ffb2-0000-1000-8000-00805f9b34fb";
 const FINAL = "0000ffb3-0000-1000-8000-00805f9b34fb";
@@ -83,6 +83,7 @@ const CONNECT_HINT_MS = 5000;   // "still connecting" hint
 const WAIT_MS = 60000;          // longest wait for a reading once listening
 const QUIET_MS = 6000;          // nothing at all from the scale this long: hint that they may already be on it
 const SILENCE_MS = 1500;        // live readings stopped this long while measuring, with no final: decide
+const FINAL_WAIT_MS = 15000;   // ...but if they stopped before a steady reading, wait this long for the final (body-composition pause)
 const STABLE_MS = 3000;         // a live reading steady this long counts if the final never arrives (the scale locks after ~3.4 s)
 const LONG_STABLE_MS = 8000;    // ...or steady this long even while live readings keep coming
 const REARM_MS = 20000;         // after a too-light final, wait this long for a proper step-on
@@ -116,7 +117,7 @@ function withTimeout(promise, ms, message) {
 // shows packet bytes or anything worked out from them; the full log leaves the phone only as
 // scrambled text, when "Copy debug log" is tapped.
 const dbg = (() => {
-  const MAX = 2500, EXPORT = 1200, SHOW = 150;
+  const MAX = 2500, EXPORT = 2000, SHOW = 150;
   const boot = Math.random().toString(16).slice(2, 6);
   let entries = [];
   try { entries = JSON.parse(localStorage.getItem(LOG_KEY)) || []; } catch (e) { entries = []; }
@@ -127,8 +128,8 @@ const dbg = (() => {
     clearTimeout(saveTimer);
     saveTimer = null;
     for (let keep = MAX; keep >= 50; keep = Math.floor(keep / 2)) {
-      try { entries = entries.slice(-keep); localStorage.setItem(LOG_KEY, JSON.stringify(entries)); return; }
-      catch (e) { /* storage full: keep fewer entries and try again */ }
+      try { localStorage.setItem(LOG_KEY, JSON.stringify(entries.slice(-keep))); return; }
+      catch (e) { /* storage full: store fewer entries; the page still holds them all for copying */ }
     }
   }
   function changed() {
@@ -190,9 +191,12 @@ const dbg = (() => {
   async function exportText() {
     persist();
     const recent = entries.slice(-EXPORT);
+    // A long morning can push out the start-up line and the early summaries: keep those anyway.
+    const pinned = entries.slice(0, entries.length - recent.length).filter((e) => e.k === "boot" || e.k === "summary").slice(-40);
     const header = "# blind-scale debug log | page " + VERSION + " | exported " + new Date().toISOString()
-      + " | " + recent.length + " of " + entries.length + " entries | " + navigator.userAgent;
-    const bytes = new TextEncoder().encode([header].concat(recent.map(fullLine)).join("\n"));
+      + " | " + recent.length + " of " + entries.length + " entries" + (pinned.length ? " + " + pinned.length + " pinned" : "")
+      + " | " + navigator.userAgent;
+    const bytes = new TextEncoder().encode([header].concat(pinned.concat(recent).map(fullLine)).join("\n"));
     try {
       if (typeof CompressionStream === "function") {
         const zipped = await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
@@ -204,7 +208,12 @@ const dbg = (() => {
   return {
     add, packet, render, persist, exportText,
     startAttempt() { attempt += 1; run = null; return attempt; },
-    trim(keep) { entries = entries.slice(-keep); persist(); },
+    trim(keep) {  // make room in storage; the page still holds every entry for copying
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      try { localStorage.setItem(LOG_KEY, JSON.stringify(entries.slice(-keep))); }
+      catch (e) { try { localStorage.removeItem(LOG_KEY); } catch (e2) {} }
+    },
     get size() { return entries.length; },
   };
 })();
@@ -242,6 +251,7 @@ function median(xs) {
   const s = xs.slice().sort((a, b) => a - b), m = s.length >> 1;
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
+const usable = (r) => !!r && typeof r.g === "number" && r.g >= MIN_GRAMS && r.g <= MAX_GRAMS && Number.isFinite(Date.parse(r.t));
 const matchesLive = (g, seen) => seen.some((s) => Math.abs(g - s) <= MATCH_GRAMS);
 // Why a reading should not be saved, or "" if it looks right. Works on numbers, never shows them.
 // `seen` holds this attempt's person-size live readings: the final must agree with one of them.
@@ -249,7 +259,7 @@ function vetReading(g, seen) {
   if (g < MIN_GRAMS || g > MAX_GRAMS) return "out of range";
   if (seen.length && !matchesLive(g, seen)) return "the final didn't match the live readings";
   const monthAgo = Date.now() - 30 * 864e5;
-  const recent = load().filter((r) => Date.parse(r.t) >= monthAgo).slice(-7).map((r) => r.g);
+  const recent = load().filter((r) => usable(r) && Date.parse(r.t) >= monthAgo).slice(-7).map((r) => r.g);
   if (recent.length >= 3) {
     const m = median(recent);
     if (Math.abs(g - m) / m > HISTORY_BAND) {
@@ -283,13 +293,13 @@ function setStatus(text, opts = {}) {
 function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
 
 function refreshCount() {
-  const list = load();
+  const all = load(), list = all.filter(usable);
   const weekAgo = Date.now() - 7 * 864e5;
   const recent = list.filter((r) => Date.parse(r.t) >= weekAgo).length;
   $("count").textContent = list.length
     ? plural(recent, "weigh-in") + " in the last 7 days, " + list.length + " saved in total"
     : "No weigh-ins saved yet";
-  $("undo").hidden = !list.length;
+  $("undo").hidden = !all.length;
 }
 
 // ---------- Weighing ----------
@@ -301,8 +311,11 @@ function bytesOf(v) {
   return new Uint8Array(0);
 }
 const kindOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
-function liveGrams(b) { return (b[6] << 16) + (b[7] << 8) + b[8]; }
-function finalGrams(b) { return (b[5] << 16) + (b[6] << 8) + b[7]; }
+// Grams are the low 18 bits of the 24-bit field. In this scale family the bits above carry the display precision
+// and units (18-20 kg decimals, 21-23 lb decimals), so they must never count as weight.
+const WEIGHT_BITS = 0x3ffff;
+function liveGrams(b) { return ((b[6] << 16) + (b[7] << 8) + b[8]) & WEIGHT_BITS; }
+function finalGrams(b) { return ((b[5] << 16) + (b[6] << 8) + b[7]) & WEIGHT_BITS; }
 const classify = (g) => (g === 0 ? "empty" : g < MIN_GRAMS ? "light" : "person-size");
 const props = (c) => ["read", "write", "writeWithoutResponse", "notify", "indicate"].filter((p) => c && c.properties && c.properties[p]);
 
@@ -331,12 +344,14 @@ function listen(target, type, fn) {
 
 function waitForReading(device, live, fin, t0, stats) {
   return new Promise((resolve, reject) => {
-    let settled = false, measuring = false, quietHinted = false, candidate = null, best = null;
-    let subscribedAt = 0, lastPacketAt = 0, lastLiveAt = 0, lightFinalAt = 0, steadyValue = null, steadySince = 0;
+    let settled = false, measuring = false, quietHinted = false, candidate = null, best = null, lonelyFinal = null, pauseNoted = false;
+    let subscribedAt = 0, lastPacketAt = 0, lastLiveAt = 0, lightFinalAt = 0, rearmBy = 0, steadyValue = null, steadySince = 0;
     const started = Date.now();
     const seen = stats.seen;
     const steadyRun = () => (steadyValue !== null && steadyValue >= MIN_GRAMS ? lastLiveAt - steadySince : 0);
     const stops = [];
+    const linkUp = () => { try { return device.gatt ? device.gatt.connected : null; } catch (e) { return "unknown"; } };
+    let lastTick = Date.now();
     const watch = setInterval(check, WATCH_MS);
 
     function settle(fn, arg) {
@@ -358,18 +373,30 @@ function waitForReading(device, live, fin, t0, stats) {
         const kind = type < 0 ? "short" : type.toString(16);
         stats.types[kind] = (stats.types[kind] || 0) + 1;
         if (!b.length && stats.types[kind] <= 3) dbg.add("warn", "a packet with no readable bytes", { value: kindOf(v), target: kindOf(ev && ev.target) });
-        let g = null;
-        if (b.length >= 9 && type === 0xa2) g = liveGrams(b);
-        if (b.length >= 9 && type === 0xa3) g = finalGrams(b);
+        let g = null, flags = 0;
+        if (b.length >= 9 && type === 0xa2) { g = liveGrams(b); flags = b[6] >> 2; }
+        if (b.length >= 9 && type === 0xa3) { g = finalGrams(b); flags = b[5] >> 2; }
+        if (flags && stats.flagBits[kind] !== flags) {
+          stats.flagBits[kind] = flags;
+          dbg.add("info", "flag bits above the weight (not counted as weight)", { type: kind, flags });
+        }
         dbg.packet(ch, b, g === null ? "" : classify(g));
         if (g === null) return;
         if (type === 0xa3) {
-          if (g >= MIN_GRAMS) {
+          if (g >= MIN_GRAMS && !seen.length) {
+            lonelyFinal = { g, at: now, ms: now - t0 };
+            dbg.add("info", "a final came before any live reading; checking the live readings first");
+          } else if (g >= MIN_GRAMS) {
             stats.finalMs = now - t0;
             settle(resolve, { g, src: "final" });
+          } else if (candidate) {
+            stats.lightFinals += 1;
           } else {
+            // Too light: a toe or one foot. Ask for a proper stand. Give up after REARM_MS without one only if
+            // someone had been standing; a toe tap before any stand just gets the instruction.
             stats.lightFinals += 1;
             lightFinalAt = now;
+            rearmBy = seen.length ? now + REARM_MS : 0;
             measuring = false;
             candidate = null;
             best = null;
@@ -379,6 +406,12 @@ function waitForReading(device, live, fin, t0, stats) {
         }
         stats.lastLive = g;
         lastLiveAt = now;
+        if (lonelyFinal) {
+          const f = lonelyFinal;
+          lonelyFinal = null;
+          if (g >= MIN_GRAMS && Math.abs(g - f.g) <= MATCH_GRAMS) { seen.push(g); stats.finalMs = f.ms; return settle(resolve, { g: f.g, src: "final" }); }
+          dbg.add("warn", "the live readings don't back up the early final; ignoring it");
+        }
         if (g !== steadyValue) { steadyValue = g; steadySince = now; }
         if (g >= MIN_GRAMS) {
           if (seen.length < 5000) seen.push(g);
@@ -387,6 +420,7 @@ function waitForReading(device, live, fin, t0, stats) {
             measuring = true;
             best = null;
             lightFinalAt = 0;
+            rearmBy = 0;
             if (stats.personMs === null) stats.personMs = now - t0;
             setStatus("Measuring… stand still with both feet on.", { busy: true });
           }
@@ -409,7 +443,20 @@ function waitForReading(device, live, fin, t0, stats) {
     function check() {
       if (settled) return;
       const now = Date.now();
+      if (now - lastTick > 4 * WATCH_MS + 1000) {
+        dbg.add("page", "weighing resumed after a pause", { ms: now - lastTick });
+        lastTick = lastPacketAt = now;
+        if (candidate) candidate.at = now;
+        if (lonelyFinal) lonelyFinal.at = now;
+        return;
+      }
+      lastTick = now;
       const run = steadyRun();
+      if (lonelyFinal && subscribedAt && now - Math.max(lonelyFinal.at, subscribedAt) >= SILENCE_MS) {
+        dbg.add("info", "no live readings came to check the early final against; using it");
+        stats.finalMs = lonelyFinal.ms;
+        return settle(resolve, { g: lonelyFinal.g, src: "final" });
+      }
       if (candidate && now - candidate.at >= SILENCE_MS) {
         dbg.add("warn", "no final came after stepping off; using the steady live reading");
         return settle(resolve, { g: candidate.g, src: "live" });
@@ -419,25 +466,32 @@ function waitForReading(device, live, fin, t0, stats) {
           dbg.add("warn", "live readings stopped and no final came; using the steady live reading", { steadyMs: best.run });
           return settle(resolve, { g: best.g, src: "live" });
         }
-        dbg.add("fail", "live readings stopped before they settled, and no final came", { steadyMs: best ? best.run : 0 });
-        return settle(reject, new Error("the scale stopped before the reading settled"));
+        // Not steady yet: the scale may be measuring body composition (bare feet), which pauses the live readings
+        // before the final comes. Wait for the final a while, unless its channel couldn't be opened.
+        if (stats.finalChannel && now - lastPacketAt < FINAL_WAIT_MS) {
+          if (!pauseNoted) { pauseNoted = true; dbg.add("info", "live readings paused before they settled; waiting for the final"); }
+        } else {
+          dbg.add("fail", "live readings stopped before they settled, and no final came", { steadyMs: best ? best.run : 0 });
+          return settle(reject, new Error("the scale stopped before the reading settled"));
+        }
       }
       if (measuring && run >= LONG_STABLE_MS) {
         dbg.add("warn", "steady for a long time but no final came; using the steady live reading", { steadyMs: run });
         return settle(resolve, { g: steadyValue, src: "live" });
       }
-      if (lightFinalAt && now - lightFinalAt >= REARM_MS) {
+      if (rearmBy && now >= rearmBy) {
         dbg.add("fail", "no proper step-on after a too-light reading");
         return settle(reject, new Error("the scale didn't start a new reading"));
       }
       if (subscribedAt && !lastLiveAt && !quietHinted && now - subscribedAt >= QUIET_MS) {
         quietHinted = true;
-        dbg.add("warn", "no live readings from the scale " + QUIET_MS / 1000 + " s after listening started", { anyPacket: !!lastPacketAt });
+        dbg.add("warn", "no live readings from the scale " + QUIET_MS / 1000 + " s after listening started", { anyPacket: !!lastPacketAt, linkUp: linkUp() });
         setStatus("Nothing from the scale yet. Step on now, or if you're already on it, step off and back on.", { busy: true });
       }
-      if (now - started >= WAIT_MS) {
-        dbg.add("fail", "no reading within " + WAIT_MS / 1000 + " s");
-        return settle(reject, new Error("no reading within a minute"));
+      if (now - started >= (measuring || candidate ? WAIT_MS + 30000 : WAIT_MS)) {
+        const up = linkUp();
+        dbg.add("fail", "no reading within " + Math.round((now - started) / 1000) + " s", { linkUp: up });
+        return settle(reject, new Error(up === false ? "the scale went to sleep before it finished" : "no reading within a minute"));
       }
     }
 
@@ -445,6 +499,12 @@ function waitForReading(device, live, fin, t0, stats) {
     stops.push(listen(fin, "characteristicvaluechanged", (ev) => onPacket("ffb3", ev, fin)));
     stops.push(listen(device, "gattserverdisconnected", () => {
       dbg.add("fail", "the scale disconnected");
+      if (lonelyFinal) { stats.finalMs = lonelyFinal.ms; return settle(resolve, { g: lonelyFinal.g, src: "final" }); }
+      const steadyG = candidate ? candidate.g : measuring && best && best.run >= STABLE_MS ? best.g : null;
+      if (steadyG !== null) {
+        dbg.add("warn", "the scale disconnected after a steady reading and no final; using the steady live reading");
+        return settle(resolve, { g: steadyG, src: "live" });
+      }
       settle(reject, new Error("the scale went to sleep before it finished"));
     }));
     (async () => {
@@ -459,8 +519,16 @@ function waitForReading(device, live, fin, t0, stats) {
       if (settled) return;
       await step("listen to the live channel", () => withTimeout(live.startNotifications(), STEP_TIMEOUT_MS, "starting to listen timed out"));
       subscribedAt = Date.now();
-      if (!settled && !measuring) setStatus("Connected. Step on now and stand still until this says Saved.", { busy: true });
-    })().catch((e) => settle(reject, new Error("couldn't listen to the scale: " + ((e && e.message) || e))));
+      dbg.add("info", "listening to the scale", { linkUp: linkUp() });
+      if (!settled && !measuring && !lightFinalAt) setStatus("Connected. Step on now and stand still until this says Saved.", { busy: true });
+    })().catch((e) => {
+      if (lonelyFinal) {
+        dbg.add("warn", "couldn't listen to live readings; using the final that came first");
+        stats.finalMs = lonelyFinal.ms;
+        return settle(resolve, { g: lonelyFinal.g, src: "final" });
+      }
+      settle(reject, new Error("couldn't listen to the scale: " + ((e && e.message) || e)));
+    });
   });
 }
 
@@ -504,7 +572,7 @@ async function weigh() {
   $("weigh").disabled = true;
   keepAwake(true);  // inside the tap: WebKit refuses a wake lock asked for after the chooser
   const t0 = Date.now();
-  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [], finalChannel: true };
+  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [], finalChannel: true, flagBits: {} };
   let device = null, outcome = "unknown", result = null;
   try {
     setStatus("Tap the scale with your toe to wake it (don't stand on it yet), then pick Runstar in the list.");
@@ -523,16 +591,23 @@ async function weigh() {
       catch (e) { if (e && e.name === "TimeoutError") throw e; server = await connect("connect, second try"); }
     } finally { clearTimeout(hint); }
     stats.connectedMs = Date.now() - t0;
-    let service;
+    let linkLost;
+    const lost = new Promise((_, rej) => { linkLost = () => rej(new Error("the scale went to sleep before it finished")); });
+    lost.catch(() => {});
+    const stopLost = listen(device, "gattserverdisconnected", () => { dbg.add("fail", "the scale disconnected while setting up"); linkLost(); });
+    const guard = (p) => Promise.race([p, lost]);
+    let service, live, fin;
     try {
-      service = await step("find the scale's service", () => withTimeout(server.getPrimaryService(SERVICE), STEP_TIMEOUT_MS, "finding the scale's service timed out"));
+    try {
+      service = await step("find the scale's service", () => guard(withTimeout(server.getPrimaryService(SERVICE), STEP_TIMEOUT_MS, "finding the scale's service timed out")));
     } catch (e) {
       try { const all = await withTimeout(server.getPrimaryServices(), 5000, "listing services timed out"); dbg.add("info", "services the phone can see", { uuids: all.map((s) => s.uuid) }); }
       catch (e2) { dbg.add("info", "couldn't list services: " + describe(e2)); }
       throw e;
     }
-    const live = await step("find the live channel", () => withTimeout(service.getCharacteristic(LIVE), STEP_TIMEOUT_MS, "finding the live channel timed out"));
-    const fin = await step("find the final channel", () => withTimeout(service.getCharacteristic(FINAL), STEP_TIMEOUT_MS, "finding the final channel timed out"));
+    live = await step("find the live channel", () => guard(withTimeout(service.getCharacteristic(LIVE), STEP_TIMEOUT_MS, "finding the live channel timed out")));
+    fin = await step("find the final channel", () => guard(withTimeout(service.getCharacteristic(FINAL), STEP_TIMEOUT_MS, "finding the final channel timed out")));
+    } finally { stopLost(); }
     dbg.add("info", "channel properties", { live: props(live), final: props(fin) });
 
     result = await waitForReading(device, live, fin, t0, stats);
@@ -547,7 +622,12 @@ async function weigh() {
       const now = new Date();
       const list = load();
       list.push({ t: now.toISOString(), local: localStamp(now), g: result.g, src: result.src === "live" ? "l" : "f" });
-      save(list);
+      try { save(list); }
+      catch (e) {
+        outcome = "not stored: " + describe(e);
+        setStatus("The scale measured you, but this phone wouldn't store it (storage full or blocked), so nothing was saved. Copy the debug log for your coach.");
+        return;
+      }
       outcome = "saved (" + result.src + ")";
       setStatus("Saved ✓  You can step off.", { ok: true });
       if (navigator.vibrate) navigator.vibrate(120);
@@ -568,7 +648,7 @@ async function weigh() {
     dbg.add("summary", "weigh-in " + n + ": " + outcome, {
       ms: Date.now() - t0, connectedMs: stats.connectedMs, packets: stats.types,
       firstPacketMs: stats.firstPacketMs, personOnScaleMs: stats.personMs, finalMs: stats.finalMs,
-      lightFinalsIgnored: stats.lightFinals, src: result && result.src, finalChannel: stats.finalChannel,
+      lightFinalsIgnored: stats.lightFinals, src: result && result.src, finalChannel: stats.finalChannel, flagBits: stats.flagBits,
       finalMatchesLive: !result || !stats.seen.length ? null : matchesLive(result.g, stats.seen),
       finalEqualsLastLive: !result || stats.lastLive === null ? null : result.g === stats.lastLive,
       finalPlausible: !result ? null : result.g >= MIN_GRAMS && result.g <= MAX_GRAMS,
@@ -581,20 +661,22 @@ async function weigh() {
 }
 
 // ---------- Undo ----------
-let undoArmedUntil = 0, undoTimer = null;
+let undoArmedUntil = 0, undoTimer = null, undoArmedFor = null;
 function whenText(r) {
   const today = localStamp(new Date()).slice(0, 10);
   const yesterday = localStamp(new Date(Date.now() - 864e5)).slice(0, 10);
-  const day = r.local.slice(0, 10), time = r.local.slice(11, 16);
+  const local = String((r && r.local) || ""), day = local.slice(0, 10), time = local.slice(11, 16);
   return day === today ? "today " + time : day === yesterday ? "yesterday " + time : day + " " + time;
 }
 function undoLast() {
   const list = load();
   if (!list.length) { refreshCount(); return; }
-  const when = whenText(list[list.length - 1]);
+  const last = list[list.length - 1];
+  const when = whenText(last);
   clearTimeout(undoTimer);
-  if (Date.now() > undoArmedUntil) {
+  if (Date.now() > undoArmedUntil || !last || last.t !== undoArmedFor) {
     undoArmedUntil = Date.now() + 6000;
+    undoArmedFor = last && last.t;
     $("undo").textContent = "Tap again to remove the weigh-in from " + when;
     undoTimer = setTimeout(() => { undoArmedUntil = 0; $("undo").textContent = "Undo last weigh-in"; }, 6000);
     return;
@@ -604,6 +686,7 @@ function undoLast() {
   save(list);
   dbg.add("ui", "removed the weigh-in from " + when);
   $("undo").textContent = "Undo last weigh-in";
+  shown = "";  // a second removal with the same text must still show
   setStatus("Removed the weigh-in from " + when + ".", { ok: true });
   refreshCount();
 }
@@ -636,13 +719,13 @@ async function copyText(text, okMessage, what) {
 
 function copyWeek() {
   const since = Date.now() - 8 * 864e5;
-  const list = load().filter((r) => Date.parse(r.t) >= since);
+  const list = load().filter((r) => usable(r) && Date.parse(r.t) >= since);
   if (!list.length) { setStatus("Nothing saved in the last 8 days yet."); return; }
   copyText(encode("BW1:", list), plural(list.length, "weigh-in") + " from the last 8 days copied. Paste it in the coach chat.", "the week (" + list.length + ")");
 }
 
 function copyAll() {
-  const list = load();
+  const list = load().filter((r) => r && typeof r === "object");
   if (!list.length) { setStatus("Nothing saved yet."); return; }
   copyText(encode("BWALL:", list), "Backup of " + plural(list.length, "weigh-in") + " copied.", "the backup (" + list.length + ")");
 }
@@ -690,6 +773,7 @@ function logBoot() {
       .then((ok) => dbg.add("env", "storage protected from clean-ups: " + ok))
       .catch((e) => dbg.add("env", "couldn't protect storage: " + describe(e)));
   }
+  return storage;
 }
 
 $("weigh").addEventListener("click", weigh);
@@ -699,7 +783,9 @@ $("copyLog").addEventListener("click", copyLog);
 $("undo").addEventListener("click", undoLast);
 $("debug").addEventListener("toggle", () => dbg.render());
 $("ver").textContent = "Page version " + VERSION;
-try { logBoot(); } catch (e) { dbg.add("error", "start-up logging failed: " + describe(e)); }
+try {
+  if (logBoot() !== "ok") setStatus("This phone isn't letting the page store weigh-ins, so none would be kept. Check Bluefy isn't in Private Browsing, then reload this page.");
+} catch (e) { dbg.add("error", "start-up logging failed: " + describe(e)); }
 refreshCount();
 </script>
 </body>
