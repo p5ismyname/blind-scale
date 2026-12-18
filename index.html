@@ -67,7 +67,7 @@
 // Runstar-R6 (ICOMON FG2019LB-F): service FFB0, live readings on FFB2 (notify), final reading on FFB3 (indicate).
 // Packets are 20 bytes and byte 3 is the type. The weight is in grams, big-endian:
 // bytes 6-8 of a live packet (0xA2), bytes 5-7 of the final packet (0xA3).
-const VERSION = "2026-12-18.5";
+const VERSION = "2026-12-18.6";
 const SERVICE = "0000ffb0-0000-1000-8000-00805f9b34fb";
 const LIVE = "0000ffb2-0000-1000-8000-00805f9b34fb";
 const FINAL = "0000ffb3-0000-1000-8000-00805f9b34fb";
@@ -87,6 +87,7 @@ const FINAL_WAIT_MS = 15000;   // ...but if they stopped before a steady reading
 const STABLE_MS = 3000;         // a live reading steady this long counts if the final never arrives (the scale locks after ~3.4 s)
 const LONG_STABLE_MS = 8000;    // ...or steady this long even while live readings keep coming
 const REARM_MS = 20000;         // after a too-light final, wait this long for a proper step-on
+const LOCK_STATES = [0x02, 0x04]; // live-packet status byte once the scale has locked the weight (seen on bare feet)
 const WATCH_MS = 250;
 
 const $ = (id) => document.getElementById(id);
@@ -380,17 +381,35 @@ function waitForReading(device, live, fin, t0, stats) {
           stats.flagBits[kind] = flags;
           dbg.add("info", "flag bits above the weight (not counted as weight)", { type: kind, flags });
         }
+        if (type === 0xa2 && b.length > 4) {
+          const st = b[4].toString(16).padStart(2, "0");
+          if (!(st in stats.scaleStates)) {
+            stats.scaleStates[st] = now - t0;
+            if (Object.keys(stats.scaleStates).length > 1) dbg.add("info", "the scale's status byte changed", { status: st });
+          }
+        }
         dbg.packet(ch, b, g === null ? "" : classify(g));
         if (g === null) return;
         if (type === 0xa3) {
-          if (g >= MIN_GRAMS && !seen.length) {
+          // A final with no person-size live reading before it is checked against the live readings when it comes as
+          // listening starts (a stale result replayed on subscribing). Later than that, the live readings were missed.
+          if (g >= MIN_GRAMS && !seen.length && (!subscribedAt || now - subscribedAt < SILENCE_MS)) {
             lonelyFinal = { g, at: now, ms: now - t0 };
             dbg.add("info", "a final came before any live reading; checking the live readings first");
           } else if (g >= MIN_GRAMS) {
+            if (!seen.length) dbg.add("info", "a final came with no live readings seen (they were missed); using it");
             stats.finalMs = now - t0;
             settle(resolve, { g, src: "final" });
           } else if (candidate) {
             stats.lightFinals += 1;
+          } else if (measuring && best && best.run >= STABLE_MS) {
+            // A too-light final as someone steps off can come before the live reading that shows the step-off:
+            // treat it as stepping off after the steady reading.
+            stats.lightFinals += 1;
+            measuring = false;
+            candidate = { g: best.g, at: now };
+            dbg.add("info", "a too-light final came after a steady reading; treating it as stepping off", { steadyMs: best.run });
+            best = null;
           } else {
             // Too light: a toe or one foot. Ask for a proper stand. Give up after REARM_MS without one only if
             // someone had been standing; a toe tap before any stand just gets the instruction.
@@ -427,6 +446,12 @@ function waitForReading(device, live, fin, t0, stats) {
           // The longest steady reading of this stand: stepping off passes through in-between readings.
           const run = steadyRun();
           if (!best || run >= best.run) best = { g, run };
+          // The scale's status byte says it has locked the weight (on bare feet it then measures body composition for
+          // 10+ s before its final). Once the page's own steadiness check agrees, save.
+          if (LOCK_STATES.includes(b[4]) && run >= STABLE_MS) {
+            dbg.add("info", "the scale locked the weight and the reading is steady; saving without waiting for the body-composition final", { steadyMs: run, status: b[4] });
+            return settle(resolve, { g, src: "lock" });
+          }
         } else if (measuring) {
           measuring = false;
           if (best && best.run >= STABLE_MS) {
@@ -491,7 +516,7 @@ function waitForReading(device, live, fin, t0, stats) {
       if (now - started >= (measuring || candidate ? WAIT_MS + 30000 : WAIT_MS)) {
         const up = linkUp();
         dbg.add("fail", "no reading within " + Math.round((now - started) / 1000) + " s", { linkUp: up });
-        return settle(reject, new Error(up === false ? "the scale went to sleep before it finished" : "no reading within a minute"));
+        return settle(reject, new Error(up === false ? "the scale went to sleep before it finished" : "no reading came in time"));
       }
     }
 
@@ -572,7 +597,7 @@ async function weigh() {
   $("weigh").disabled = true;
   keepAwake(true);  // inside the tap: WebKit refuses a wake lock asked for after the chooser
   const t0 = Date.now();
-  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [], finalChannel: true, flagBits: {} };
+  const stats = { types: {}, connectedMs: null, firstPacketMs: null, personMs: null, finalMs: null, lightFinals: 0, lastLive: null, seen: [], finalChannel: true, flagBits: {}, scaleStates: {} };
   let device = null, outcome = "unknown", result = null;
   try {
     setStatus("Tap the scale with your toe to wake it (don't stand on it yet), then pick Runstar in the list.");
@@ -621,7 +646,7 @@ async function weigh() {
     } else {
       const now = new Date();
       const list = load();
-      list.push({ t: now.toISOString(), local: localStamp(now), g: result.g, src: result.src === "live" ? "l" : "f" });
+      list.push({ t: now.toISOString(), local: localStamp(now), g: result.g, src: result.src === "final" ? "f" : "l" });
       try { save(list); }
       catch (e) {
         outcome = "not stored: " + describe(e);
@@ -648,7 +673,7 @@ async function weigh() {
     dbg.add("summary", "weigh-in " + n + ": " + outcome, {
       ms: Date.now() - t0, connectedMs: stats.connectedMs, packets: stats.types,
       firstPacketMs: stats.firstPacketMs, personOnScaleMs: stats.personMs, finalMs: stats.finalMs,
-      lightFinalsIgnored: stats.lightFinals, src: result && result.src, finalChannel: stats.finalChannel, flagBits: stats.flagBits,
+      lightFinalsIgnored: stats.lightFinals, src: result && result.src, finalChannel: stats.finalChannel, flagBits: stats.flagBits, scaleStates: stats.scaleStates,
       finalMatchesLive: !result || !stats.seen.length ? null : matchesLive(result.g, stats.seen),
       finalEqualsLastLive: !result || stats.lastLive === null ? null : result.g === stats.lastLive,
       finalPlausible: !result ? null : result.g >= MIN_GRAMS && result.g <= MAX_GRAMS,
@@ -674,20 +699,23 @@ function undoLast() {
   const last = list[list.length - 1];
   const when = whenText(last);
   clearTimeout(undoTimer);
-  if (Date.now() > undoArmedUntil || !last || last.t !== undoArmedFor) {
+  // Arm for this exact record; a damaged entry (no date) gets a key of its own so it can be removed too.
+  const key = last && typeof last === "object" && last.t ? String(last.t) : "(no date)";
+  const what = String(when).trim() ? "the weigh-in from " + when : "a damaged entry";
+  if (Date.now() > undoArmedUntil || key !== undoArmedFor) {
     undoArmedUntil = Date.now() + 6000;
-    undoArmedFor = last && last.t;
-    $("undo").textContent = "Tap again to remove the weigh-in from " + when;
+    undoArmedFor = key;
+    $("undo").textContent = "Tap again to remove " + what;
     undoTimer = setTimeout(() => { undoArmedUntil = 0; $("undo").textContent = "Undo last weigh-in"; }, 6000);
     return;
   }
   undoArmedUntil = 0;
   list.pop();
   save(list);
-  dbg.add("ui", "removed the weigh-in from " + when);
+  dbg.add("ui", "removed " + what);
   $("undo").textContent = "Undo last weigh-in";
   shown = "";  // a second removal with the same text must still show
-  setStatus("Removed the weigh-in from " + when + ".", { ok: true });
+  setStatus("Removed " + what + ".", { ok: true });
   refreshCount();
 }
 
